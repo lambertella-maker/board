@@ -2083,10 +2083,15 @@ function onTabTap(id) {
   }
 }
 
-// ─── REMEMBER WHERE YOU WERE ─────────────────────────────────────────────────
-// iOS reloads home-screen apps after time in the background. Save the screen
-// (tab, scroll, open recipe, ideas, cook step, grocery ticks) and put it back.
+// ─── REMEMBER WHERE YOU WERE (BRIEFLY) ───────────────────────────────────────
+// Like most phone apps: a short break brings you back to exactly where you
+// were (tab, scroll, open recipe). After a longer break the app opens fresh on
+// Home at the top. Your ideas, ticks, grocery list and fridge always stay, a
+// recipe you're cooking stays open longer, and a half-written recipe is kept.
 const UI_STATE_KEY = 'ui_state_v1';
+const RESUME_WINDOW_MS = 10 * 60 * 1000;          // 10 minutes
+const COOK_RESUME_WINDOW_MS = 3 * 60 * 60 * 1000; // 3 hours
+let leftAt = 0;
 let uiRestoring = false;
 let _uiSaveTimer = null;
 
@@ -2134,15 +2139,18 @@ function restoreUiState() {
   let s = null;
   try { s = JSON.parse(localStorage.getItem(UI_STATE_KEY) || 'null'); } catch(e) {}
   if (!s || s.v !== 1) { showTab('home'); return; }
+  const away = Date.now() - (s.at || 0);
+  const fresh = !(away >= 0 && away <= RESUME_WINDOW_MS);
+  const keepCooking = away >= 0 && away <= COOK_RESUME_WINDOW_MS;
   uiRestoring = true;
   const byId = id => active().find(r => r.id === id);
   try {
-    // Recipes tab
-    if (s.filter) {
+    // Recipes tab (filter and search are only kept after a short break)
+    if (!fresh && s.filter) {
       currentFilter = s.filter;
       document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c.dataset.filter === s.filter));
     }
-    if (s.search) {
+    if (!fresh && s.search) {
       document.getElementById('recipe-search').value = s.search;
       currentSearch = s.search.toLowerCase().trim();
     }
@@ -2167,8 +2175,8 @@ function restoreUiState() {
     }
 
     // Tab + per-tab scroll
-    Object.assign(tabScroll, s.scroll || {});
-    const tab = ['home', 'recipes', 'ideas'].includes(s.tab) ? s.tab : 'home';
+    if (!fresh) Object.assign(tabScroll, s.scroll || {});
+    const tab = !fresh && ['home', 'recipes', 'ideas'].includes(s.tab) ? s.tab : 'home';
     currentTab = '';
     showTab(tab);
     const content = document.getElementById('content');
@@ -2177,7 +2185,7 @@ function restoreUiState() {
     requestAnimationFrame(() => { content.scrollTop = y; });
 
     // Overlays, innermost last
-    if (s.modal && byId(s.modal.id)) {
+    if (!fresh && s.modal && byId(s.modal.id)) {
       openModal(s.modal.id);
       if (s.modal.servings && s.modal.servings !== modalCurrentServings) changeServings(s.modal.id, s.modal.servings - modalCurrentServings);
       const m = document.getElementById('modal');
@@ -2185,8 +2193,8 @@ function restoreUiState() {
       m.scrollTop = s.modal.scroll || 0;
       requestAnimationFrame(() => { m.scrollTop = s.modal.scroll || 0; });
     }
-    if (s.groceryOpen && ideas) showGroceryModal();
-    if (s.cook && byId(s.cook.id)) {
+    if (!fresh && s.groceryOpen && ideas) showGroceryModal();
+    if (keepCooking && s.cook && byId(s.cook.id)) {
       startCookMode(s.cook.id);
       cookStep = Math.max(0, Math.min(cookRecipe.method.length - 1, s.cook.step || 0));
       renderCookStep();
@@ -2200,7 +2208,7 @@ function restoreUiState() {
         else if (left < tm.secs) document.getElementById('cook-timer-toggle').textContent = '▶ Resume';
       }
     }
-    if (s.add) {
+    if (s.add && (!fresh || (s.add.text || '').trim())) {
       showAddRecipe();
       document.getElementById('ar-text-input').value = s.add.text || '';
     }
@@ -2211,15 +2219,49 @@ function restoreUiState() {
   }
 }
 
+// The app stayed in memory but you were away a while: same as a fresh open.
+function startFreshIfAway() {
+  if (!leftAt) return;
+  const away = Date.now() - leftAt;
+  leftAt = 0;
+  if (away <= RESUME_WINDOW_MS) return;
+  if (document.getElementById('edit-recipe-screen').classList.contains('open')) return;
+  if (document.getElementById('cook-mode').classList.contains('open')) {
+    if (away <= COOK_RESUME_WINDOW_MS) return;
+    exitCookMode();
+  }
+  const addOpen = document.getElementById('add-recipe-screen').classList.contains('open');
+  if (addOpen && document.getElementById('ar-text-input').value.trim()) return;
+  if (addOpen) hideAddRecipe();
+  if (openRecipeId) closeModal();
+  closeGroceryModal();
+  hidePhotoMenu();
+  closePhotoAdjust();
+  document.getElementById('img-lightbox').classList.remove('open');
+  currentSearch = '';
+  document.getElementById('recipe-search').value = '';
+  setFilter('All');
+  Object.keys(tabScroll).forEach(k => delete tabScroll[k]);
+  showTab('home');
+  document.getElementById('content').scrollTop = 0;
+  saveUiState();
+}
+function markLeft() { if (!leftAt) leftAt = Date.now(); }
+
 function initUiStatePersistence() {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { saveUiState(); return; }
+    if (document.visibilityState === 'hidden') { markLeft(); saveUiState(); return; }
+    startFreshIfAway();
     // The screen wake lock is dropped while hidden; take it back if still cooking.
     if (document.getElementById('cook-mode').classList.contains('open') && navigator.wakeLock) {
       navigator.wakeLock.request('screen').then(wl => { wakeLock = wl; }).catch(() => {});
     }
   });
-  window.addEventListener('pagehide', saveUiState);
+  window.addEventListener('pagehide', () => { markLeft(); saveUiState(); });
+  // Desktop: a window left open behind others counts as away until it's back in focus.
+  window.addEventListener('blur', markLeft);
+  window.addEventListener('focus', startFreshIfAway);
+  window.addEventListener('pageshow', e => { if (e.persisted) startFreshIfAway(); });
   document.getElementById('content').addEventListener('scroll', scheduleUiSave, { passive: true });
   document.getElementById('modal').addEventListener('scroll', scheduleUiSave, { passive: true });
   document.getElementById('recipe-search').addEventListener('input', scheduleUiSave);
@@ -4293,7 +4335,7 @@ document.addEventListener('DOMContentLoaded', () => {
   localStorage.setItem('photo_overrides', JSON.stringify(photoOverrides));
   localStorage.setItem('photo_meta', JSON.stringify(photoMeta));
 
-  // Reopen exactly where you left off (tab, scroll, open recipe, ideas, cook step).
+  // Reopen where you left off after a short break; otherwise start on Home.
   localStorage.removeItem('lastTab');
   initAlphaRail();
   initTitleEditing();
