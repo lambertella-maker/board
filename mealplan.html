@@ -2083,15 +2083,18 @@ function onTabTap(id) {
   }
 }
 
-// ─── REMEMBER WHERE YOU WERE (BRIEFLY) ───────────────────────────────────────
-// Like most phone apps: a short break brings you back to exactly where you
-// were (tab, scroll, open recipe). After a longer break the app opens fresh on
-// Home at the top. Your ideas, ticks, grocery list and fridge always stay, a
-// recipe you're cooking stays open longer, and a half-written recipe is kept.
-const UI_STATE_KEY = 'ui_state_v1';
-const RESUME_WINDOW_MS = 10 * 60 * 1000;          // 10 minutes
-const COOK_RESUME_WINDOW_MS = 3 * 60 * 60 * 1000; // 3 hours
-let leftAt = 0;
+// ─── WHERE YOU WERE (iOS app rules) ──────────────────────────────────────────
+// Like a native iPhone/Mac app:
+// • Switch away and back: nothing changes. The page stays in memory as is.
+// • iOS closes the app in the background by itself (or you reload): it comes back
+//   exactly where you were. sessionStorage survives those reloads.
+// • You swipe the app away / close the tab: next launch starts on Home at the top.
+//   sessionStorage is gone with the session, so screen position is not restored.
+// Your content (ideas, ticks, grocery list, fridge, a half-typed recipe) is kept
+// in localStorage and is always there, whichever way the app opens.
+const UI_STATE_KEY = 'ui_state_v2';   // sessionStorage: screen position
+const UI_DATA_KEY = 'ui_data_v1';     // localStorage: your content
+const LEGACY_UI_STATE_KEY = 'ui_state_v1';
 let uiRestoring = false;
 let _uiSaveTimer = null;
 
@@ -2102,32 +2105,39 @@ function ideasView() {
   return 'ideas-splash';
 }
 
+function collectUiData() {
+  return {
+    ideas: ideas ? { d: ideas.dinners.map(r => r.id), l: ideas.lunches.map(r => r.id) } : null,
+    dessert: dessertIdea?.id || null,
+    checked: [...checkedIdeas],
+    groceryChecked: [...groceryChecked],
+    fridge: fridgeItems,
+    ideasView: ideasView() === 'fridge-panel' ? 'ideas-splash' : ideasView(),
+    addDraft: document.getElementById('ar-text-input').value || '',
+  };
+}
+
 function collectUiState() {
   const content = document.getElementById('content');
   tabScroll[currentTab] = content.scrollTop;
   const modal = document.getElementById('modal');
   const cookOpen = document.getElementById('cook-mode').classList.contains('open') && cookRecipe;
-  const addOpen = document.getElementById('add-recipe-screen').classList.contains('open');
   return {
-    v: 1, at: Date.now(), tab: currentTab, scroll: { ...tabScroll },
+    v: 2, tab: currentTab, scroll: { ...tabScroll },
     filter: currentFilter, search: document.getElementById('recipe-search')?.value || '',
     ideasView: ideasView(),
-    ideas: ideas ? { d: ideas.dinners.map(r => r.id), l: ideas.lunches.map(r => r.id) } : null,
-    dessert: dessertIdea?.id || null,
-    checked: [...checkedIdeas],
-    groceryChecked: [...groceryChecked],
     groceryOpen: document.getElementById('grocery-modal').classList.contains('open'),
-    fridge: fridgeItems,
     modal: openRecipeId ? { id: openRecipeId, servings: modalCurrentServings, scroll: modal.scrollTop, expanded: modal.classList.contains('expanded') } : null,
     cook: cookOpen ? { id: cookRecipe.id, step: cookStep, timer: cookTimerSecs ? { secs: cookTimerSecs, remaining: cookTimerRemaining, endsAt: cookTimerRunning ? cookTimerEndsAt : 0 } : null } : null,
-    add: addOpen ? { text: document.getElementById('ar-text-input').value } : null,
+    addOpen: document.getElementById('add-recipe-screen').classList.contains('open'),
   };
 }
 
 function saveUiState() {
   if (uiRestoring) return;
   clearTimeout(_uiSaveTimer);
-  try { localStorage.setItem(UI_STATE_KEY, JSON.stringify(collectUiState())); } catch(e) {}
+  try { localStorage.setItem(UI_DATA_KEY, JSON.stringify(collectUiData())); } catch(e) {}
+  try { sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(collectUiState())); } catch(e) {}
 }
 function scheduleUiSave() {
   if (uiRestoring) return;
@@ -2135,57 +2145,68 @@ function scheduleUiSave() {
   _uiSaveTimer = setTimeout(saveUiState, 250);
 }
 
+function readJsonFrom(store, key) {
+  try { return JSON.parse(store.getItem(key) || 'null'); } catch(e) { return null; }
+}
+
 function restoreUiState() {
-  let s = null;
-  try { s = JSON.parse(localStorage.getItem(UI_STATE_KEY) || 'null'); } catch(e) {}
-  if (!s || s.v !== 1) { showTab('home'); return; }
-  const away = Date.now() - (s.at || 0);
-  const fresh = !(away >= 0 && away <= RESUME_WINDOW_MS);
-  const keepCooking = away >= 0 && away <= COOK_RESUME_WINDOW_MS;
+  // Content: always. One-time move from the old combined key.
+  let d = readJsonFrom(localStorage, UI_DATA_KEY);
+  const legacy = readJsonFrom(localStorage, LEGACY_UI_STATE_KEY);
+  if (!d && legacy) d = { ...legacy, addDraft: legacy.add?.text || '' };
+  if (legacy) try { localStorage.removeItem(LEGACY_UI_STATE_KEY); } catch(e) {}
+  d = d || {};
+  // Screen position: only within the same app session.
+  const s = readJsonFrom(sessionStorage, UI_STATE_KEY);
+  const resume = !!(s && s.v === 2);
+
   uiRestoring = true;
   const byId = id => active().find(r => r.id === id);
   try {
-    // Recipes tab (filter and search are only kept after a short break)
-    if (!fresh && s.filter) {
+    // Recipes tab
+    if (resume && s.filter) {
       currentFilter = s.filter;
       document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c.dataset.filter === s.filter));
     }
-    if (!fresh && s.search) {
+    if (resume && s.search) {
       document.getElementById('recipe-search').value = s.search;
       currentSearch = s.search.toLowerCase().trim();
     }
     renderRecipes(currentFilter);
 
-    // Ideas tab
-    fridgeItems = Array.isArray(s.fridge) ? s.fridge : [];
+    // Ideas tab content
+    fridgeItems = Array.isArray(d.fridge) ? d.fridge : [];
     renderFridgeTags();
-    checkedIdeas = new Set(s.checked || []);
-    groceryChecked = new Set(s.groceryChecked || []);
-    if (s.ideas) {
-      const d = (s.ideas.d || []).map(byId).filter(Boolean);
-      const l = (s.ideas.l || []).map(byId).filter(Boolean);
-      if (d.length || l.length) ideas = { dinners: d, lunches: l };
-      dessertIdea = s.dessert ? byId(s.dessert) || null : null;
+    checkedIdeas = new Set(d.checked || []);
+    groceryChecked = new Set(d.groceryChecked || []);
+    if (d.ideas) {
+      const dn = (d.ideas.d || []).map(byId).filter(Boolean);
+      const ln = (d.ideas.l || []).map(byId).filter(Boolean);
+      if (dn.length || ln.length) ideas = { dinners: dn, lunches: ln };
+      dessertIdea = d.dessert ? byId(d.dessert) || null : null;
     }
-    if (s.ideasView === 'ideas-results' && ideas) showIdeasResults(true);
-    else if (s.ideasView === 'fridge-results' && fridgeItems.length) runFridgeRaid();
-    else if (s.ideasView === 'fridge-panel') {
+    const view = resume ? s.ideasView : d.ideasView;
+    if (view === 'ideas-results' && ideas) showIdeasResults(true);
+    else if (view === 'fridge-results' && fridgeItems.length) runFridgeRaid();
+    else if (view === 'fridge-panel') {
       document.getElementById('ideas-splash').style.display = 'none';
       document.getElementById('fridge-panel').style.display = 'block';
     }
+    if (d.addDraft) document.getElementById('ar-text-input').value = d.addDraft;
 
     // Tab + per-tab scroll
-    if (!fresh) Object.assign(tabScroll, s.scroll || {});
-    const tab = !fresh && ['home', 'recipes', 'ideas'].includes(s.tab) ? s.tab : 'home';
+    if (resume) Object.assign(tabScroll, s.scroll || {});
+    const tab = resume && ['home', 'recipes', 'ideas'].includes(s.tab) ? s.tab : 'home';
     currentTab = '';
     showTab(tab);
     const content = document.getElementById('content');
     const y = tabScroll[tab] || 0;
     content.scrollTop = y;
     requestAnimationFrame(() => { content.scrollTop = y; });
+    if (!resume) return;
 
     // Overlays, innermost last
-    if (!fresh && s.modal && byId(s.modal.id)) {
+    if (s.modal && byId(s.modal.id)) {
       openModal(s.modal.id);
       if (s.modal.servings && s.modal.servings !== modalCurrentServings) changeServings(s.modal.id, s.modal.servings - modalCurrentServings);
       const m = document.getElementById('modal');
@@ -2193,8 +2214,8 @@ function restoreUiState() {
       m.scrollTop = s.modal.scroll || 0;
       requestAnimationFrame(() => { m.scrollTop = s.modal.scroll || 0; });
     }
-    if (!fresh && s.groceryOpen && ideas) showGroceryModal();
-    if (keepCooking && s.cook && byId(s.cook.id)) {
+    if (s.groceryOpen && ideas) showGroceryModal();
+    if (s.cook && byId(s.cook.id)) {
       startCookMode(s.cook.id);
       cookStep = Math.max(0, Math.min(cookRecipe.method.length - 1, s.cook.step || 0));
       renderCookStep();
@@ -2208,10 +2229,7 @@ function restoreUiState() {
         else if (left < tm.secs) document.getElementById('cook-timer-toggle').textContent = '▶ Resume';
       }
     }
-    if (s.add && (!fresh || (s.add.text || '').trim())) {
-      showAddRecipe();
-      document.getElementById('ar-text-input').value = s.add.text || '';
-    }
+    if (s.addOpen) showAddRecipe();
   } catch(e) {
     showTab('home');
   } finally {
@@ -2219,49 +2237,17 @@ function restoreUiState() {
   }
 }
 
-// The app stayed in memory but you were away a while: same as a fresh open.
-function startFreshIfAway() {
-  if (!leftAt) return;
-  const away = Date.now() - leftAt;
-  leftAt = 0;
-  if (away <= RESUME_WINDOW_MS) return;
-  if (document.getElementById('edit-recipe-screen').classList.contains('open')) return;
-  if (document.getElementById('cook-mode').classList.contains('open')) {
-    if (away <= COOK_RESUME_WINDOW_MS) return;
-    exitCookMode();
-  }
-  const addOpen = document.getElementById('add-recipe-screen').classList.contains('open');
-  if (addOpen && document.getElementById('ar-text-input').value.trim()) return;
-  if (addOpen) hideAddRecipe();
-  if (openRecipeId) closeModal();
-  closeGroceryModal();
-  hidePhotoMenu();
-  closePhotoAdjust();
-  document.getElementById('img-lightbox').classList.remove('open');
-  currentSearch = '';
-  document.getElementById('recipe-search').value = '';
-  setFilter('All');
-  Object.keys(tabScroll).forEach(k => delete tabScroll[k]);
-  showTab('home');
-  document.getElementById('content').scrollTop = 0;
-  saveUiState();
-}
-function markLeft() { if (!leftAt) leftAt = Date.now(); }
-
 function initUiStatePersistence() {
+  // The browser must not jump the scroll position on its own; we do it above.
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { markLeft(); saveUiState(); return; }
-    startFreshIfAway();
+    if (document.visibilityState === 'hidden') { saveUiState(); return; }
     // The screen wake lock is dropped while hidden; take it back if still cooking.
     if (document.getElementById('cook-mode').classList.contains('open') && navigator.wakeLock) {
       navigator.wakeLock.request('screen').then(wl => { wakeLock = wl; }).catch(() => {});
     }
   });
-  window.addEventListener('pagehide', () => { markLeft(); saveUiState(); });
-  // Desktop: a window left open behind others counts as away until it's back in focus.
-  window.addEventListener('blur', markLeft);
-  window.addEventListener('focus', startFreshIfAway);
-  window.addEventListener('pageshow', e => { if (e.persisted) startFreshIfAway(); });
+  window.addEventListener('pagehide', saveUiState);
   document.getElementById('content').addEventListener('scroll', scheduleUiSave, { passive: true });
   document.getElementById('modal').addEventListener('scroll', scheduleUiSave, { passive: true });
   document.getElementById('recipe-search').addEventListener('input', scheduleUiSave);
@@ -4335,7 +4321,7 @@ document.addEventListener('DOMContentLoaded', () => {
   localStorage.setItem('photo_overrides', JSON.stringify(photoOverrides));
   localStorage.setItem('photo_meta', JSON.stringify(photoMeta));
 
-  // Reopen where you left off after a short break; otherwise start on Home.
+  // Same session (iOS background reload): reopen where you were. New launch: Home.
   localStorage.removeItem('lastTab');
   initAlphaRail();
   initTitleEditing();
