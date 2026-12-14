@@ -2083,18 +2083,13 @@ function onTabTap(id) {
   }
 }
 
-// ─── WHERE YOU WERE (iOS app rules) ──────────────────────────────────────────
-// Like a native iPhone/Mac app:
-// • Switch away and back: nothing changes. The page stays in memory as is.
-// • iOS closes the app in the background by itself (or you reload): it comes back
-//   exactly where you were. sessionStorage survives those reloads.
-// • You swipe the app away / close the tab: next launch starts on Home at the top.
-//   sessionStorage is gone with the session, so screen position is not restored.
-// Your content (ideas, ticks, grocery list, fridge, a half-typed recipe) is kept
-// in localStorage and is always there, whichever way the app opens.
-const UI_STATE_KEY = 'ui_state_v2';   // sessionStorage: screen position
-const UI_DATA_KEY = 'ui_data_v1';     // localStorage: your content
-const LEGACY_UI_STATE_KEY = 'ui_state_v1';
+// ─── WHERE YOU WERE ──────────────────────────────────────────────────────────
+// Kept open (including iOS reloading it in the background): every tab stays as it was.
+// Closed and opened again: every tab starts fresh, on Home.
+// Both screen and working state live in sessionStorage, which ends when the app closes.
+// Recipes, favourites, photos and edits are saved separately and always stay.
+const UI_STATE_KEY = 'ui_state_v2';
+const UI_DATA_KEY = 'ui_data_v2';
 let uiRestoring = false;
 let _uiSaveTimer = null;
 
@@ -2112,7 +2107,6 @@ function collectUiData() {
     checked: [...checkedIdeas],
     groceryChecked: [...groceryChecked],
     fridge: fridgeItems,
-    ideasView: ideasView() === 'fridge-panel' ? 'ideas-splash' : ideasView(),
     addDraft: document.getElementById('ar-text-input').value || '',
   };
 }
@@ -2136,7 +2130,7 @@ function collectUiState() {
 function saveUiState() {
   if (uiRestoring) return;
   clearTimeout(_uiSaveTimer);
-  try { localStorage.setItem(UI_DATA_KEY, JSON.stringify(collectUiData())); } catch(e) {}
+  try { sessionStorage.setItem(UI_DATA_KEY, JSON.stringify(collectUiData())); } catch(e) {}
   try { sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(collectUiState())); } catch(e) {}
 }
 function scheduleUiSave() {
@@ -2150,15 +2144,11 @@ function readJsonFrom(store, key) {
 }
 
 function restoreUiState() {
-  // Content: always. One-time move from the old combined key.
-  let d = readJsonFrom(localStorage, UI_DATA_KEY);
-  const legacy = readJsonFrom(localStorage, LEGACY_UI_STATE_KEY);
-  if (!d && legacy) d = { ...legacy, addDraft: legacy.add?.text || '' };
-  if (legacy) try { localStorage.removeItem(LEGACY_UI_STATE_KEY); } catch(e) {}
-  d = d || {};
-  // Screen position: only within the same app session.
+  // Older versions kept this after closing; clear it out.
+  try { ['ui_state_v1', 'ui_data_v1'].forEach(k => localStorage.removeItem(k)); } catch(e) {}
   const s = readJsonFrom(sessionStorage, UI_STATE_KEY);
   const resume = !!(s && s.v === 2);
+  const d = (resume && readJsonFrom(sessionStorage, UI_DATA_KEY)) || {};
 
   uiRestoring = true;
   const byId = id => active().find(r => r.id === id);
@@ -2185,14 +2175,15 @@ function restoreUiState() {
       if (dn.length || ln.length) ideas = { dinners: dn, lunches: ln };
       dessertIdea = d.dessert ? byId(d.dessert) || null : null;
     }
-    const view = resume ? s.ideasView : d.ideasView;
+    const view = resume ? s.ideasView : 'ideas-splash';
     if (view === 'ideas-results' && ideas) showIdeasResults(true);
     else if (view === 'fridge-results' && fridgeItems.length) runFridgeRaid();
     else if (view === 'fridge-panel') {
       document.getElementById('ideas-splash').style.display = 'none';
       document.getElementById('fridge-panel').style.display = 'block';
     }
-    if (d.addDraft) document.getElementById('ar-text-input').value = d.addDraft;
+    document.getElementById('ar-text-input').value = d.addDraft || '';
+    if (!resume) document.getElementById('recipe-search').value = '';
 
     // Tab + per-tab scroll
     if (resume) Object.assign(tabScroll, s.scroll || {});
